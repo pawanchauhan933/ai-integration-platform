@@ -1,0 +1,5 @@
+export const APP_CONSTANTS = {
+  DEFAULT_API_VERSION: 'v1',
+  DEFAULT_LANGUAGE: 'en',
+  DEFAULT_TIMEZONE: 'UTC',
+} as const;
