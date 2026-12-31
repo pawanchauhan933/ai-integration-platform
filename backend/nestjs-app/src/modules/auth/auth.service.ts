@@ -5,6 +5,8 @@ import { JwtService } from '@nestjs/jwt';
 import * as argon2 from 'argon2';
 import { LoginDto } from './dto/login.dto';
 import { randomBytes } from 'crypto';
+
+
 @Injectable()
 export class AuthService {
   constructor(
@@ -70,34 +72,38 @@ export class AuthService {
   }
 
   private async createRefreshToken(userId: string) {
-    const refreshToken = randomBytes(64).toString('hex');
+    const selector = randomBytes(16).toString('hex');
+    const secret = randomBytes(32).toString('hex');
 
-    const tokenHash = await argon2.hash(refreshToken);
+    const tokenHash = await argon2.hash(secret);
 
     const expiresAt = new Date();
     expiresAt.setDate(expiresAt.getDate() + 7);
 
     await this.prisma.refreshToken.create({
       data: {
+        selector,
         tokenHash,
         userId,
         expiresAt,
       },
     });
 
-    return refreshToken;
+    return `${selector}.${secret}`;
   }
 
   async refresh(refreshToken: string) {
-    const now = new Date();
+    // 1. Split selector and secret
+    const [selector, secret] = refreshToken.split('.');
 
-    // 1. Find active, non-expired refresh tokens
-    const storedTokens = await this.prisma.refreshToken.findMany({
+    if (!selector || !secret) {
+      throw new UnauthorizedException('Invalid refresh token');
+    }
+
+    // 2. Find refresh token using selector
+    const storedToken = await this.prisma.refreshToken.findUnique({
       where: {
-        revokedAt: null,
-        expiresAt: {
-          gt: now,
-        },
+        selector,
       },
       include: {
         user: {
@@ -111,34 +117,38 @@ export class AuthService {
       },
     });
 
-    // 2. Find matching token hash
-    let matchedToken: (typeof storedTokens)[number] | undefined;
-
-    for (const storedToken of storedTokens) {
-      const isValid = await argon2.verify(storedToken.tokenHash, refreshToken);
-
-      if (isValid) {
-        matchedToken = storedToken;
-        break;
-      }
-    }
-
-    if (!matchedToken || matchedToken.user.status === 'INACTIVE') {
+    // 3. Validate token record
+    if (
+      !storedToken ||
+      storedToken.revokedAt ||
+      storedToken.expiresAt <= new Date() ||
+      storedToken.user.status === 'INACTIVE'
+    ) {
       throw new UnauthorizedException('Invalid refresh token');
     }
 
-    // 3. Generate replacement refresh token
-    const newRefreshToken = randomBytes(64).toString('hex');
-    const newTokenHash = await argon2.hash(newRefreshToken);
+    // 4. Verify secret against stored Argon2 hash
+    const isValid = await argon2.verify(storedToken.tokenHash, secret);
 
-    const expiresAt = new Date();
-    expiresAt.setDate(expiresAt.getDate() + 7);
+    if (!isValid) {
+      throw new UnauthorizedException('Invalid refresh token');
+    }
 
-    // 4. Atomically revoke old token and save new token
+    // 5. Generate new selector and secret
+    const newSelector = randomBytes(16).toString('hex');
+    const newSecret = randomBytes(32).toString('hex');
+
+    const newTokenHash = await argon2.hash(newSecret);
+
+    const now = new Date();
+
+    const expiresAt = new Date(now.getTime() + 7 * 24 * 60 * 60 * 1000);
+
+    // 6. Revoke old token and create new token atomically
     await this.prisma.$transaction(async (tx) => {
       const revoked = await tx.refreshToken.updateMany({
         where: {
-          id: matchedToken.id,
+          id: storedToken.id,
           revokedAt: null,
           expiresAt: {
             gt: now,
@@ -149,80 +159,68 @@ export class AuthService {
         },
       });
 
+      // Prevent reuse of an already-consumed token
       if (revoked.count !== 1) {
         throw new UnauthorizedException('Refresh token already used');
       }
 
+      // Save new refresh token
       await tx.refreshToken.create({
         data: {
+          selector: newSelector,
           tokenHash: newTokenHash,
-          userId: matchedToken.userId,
+          userId: storedToken.userId,
           expiresAt,
         },
       });
     });
 
-    // 5. Generate new access token
+    // 7. Generate new access token
     const accessToken = await this.jwtService.signAsync({
-      sub: matchedToken.user.id,
-      email: matchedToken.user.email,
+      sub: storedToken.user.id,
+      email: storedToken.user.email,
     });
 
+    // 8. Return new tokens
     return {
       accessToken,
-      refreshToken: newRefreshToken,
+      refreshToken: `${newSelector}.${newSecret}`,
       tokenType: 'Bearer',
       expiresIn: 900,
     };
   }
 
-async logout(refreshToken: string) {
-  const activeTokens = await this.prisma.refreshToken.findMany({
-    where: {
-      revokedAt: null,
-      expiresAt: {
-        gt: new Date(),
-      },
-    },
-    select: {
-      id: true,
-      tokenHash: true,
-    },
-  });
+  async logout(refreshToken: string) {
+    const [selector, secret] = refreshToken.split('.');
 
-  let matchedToken:
-    | (typeof activeTokens)[number]
-    | undefined;
+    if (!selector || !secret) {
+      return { message: 'Logged out successfully' };
+    }
 
-  for (const storedToken of activeTokens) {
-    const isValid = await argon2.verify(
-      storedToken.tokenHash,
-      refreshToken,
-    );
+    const storedToken = await this.prisma.refreshToken.findUnique({
+      where: { selector },
+    });
+
+    if (!storedToken || storedToken.revokedAt) {
+      return { message: 'Logged out successfully' };
+    }
+
+    const isValid = await argon2.verify(storedToken.tokenHash, secret);
 
     if (isValid) {
-      matchedToken = storedToken;
-      break;
+      await this.prisma.refreshToken.updateMany({
+        where: {
+          id: storedToken.id,
+          revokedAt: null,
+        },
+        data: {
+          revokedAt: new Date(),
+        },
+      });
     }
+
+    return {
+      message: 'Logged out successfully',
+    };
   }
-
-  if (matchedToken) {
-    await this.prisma.refreshToken.updateMany({
-      where: {
-        id: matchedToken.id,
-        revokedAt: null,
-      },
-      data: {
-        revokedAt: new Date(),
-      },
-    });
-  }
-
-  return {
-    message: 'Logged out successfully',
-  };
-}
-
-
-
 }
